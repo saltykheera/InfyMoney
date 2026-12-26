@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from .agent import run_voice_session
 from .config import settings
 from .money_client import money_client
+from .newspaper import newspaper_store
 from .pending import PendingActionState
 from .sarvam_rest import (
     extract_expenses_from_text,
@@ -21,6 +22,7 @@ from .sarvam_rest import (
     sarvam_chat,
     synthesize_speech,
 )
+from .suchi_agent import run_suchi_voice_session
 
 app = FastAPI(title="PaisaLens Voice Agent Server", version="0.2.0")
 
@@ -34,6 +36,8 @@ app.add_middleware(
 
 # Per-session pending action store for text /api/chat double confirmation
 _CHAT_PENDING: dict[str, PendingActionState] = {}
+# Per-session chat history for Suchi newspaper Q&A
+_SUCHI_CHAT_HISTORY: dict[str, list[dict[str, str]]] = {}
 
 
 def _get_chat_pending(session_id: str) -> PendingActionState:
@@ -67,6 +71,14 @@ class TTSRequest(BaseModel):
     text: str
     language: str | None = None
     voice: str | None = None
+
+
+class SuchiChatRequest(BaseModel):
+    message: str
+    language: str | None = None
+    include_audio: bool = False
+    session_id: str = "suchi-default"
+    active_page: int | None = None
 
 
 class ConfirmDraftsRequest(BaseModel):
@@ -345,3 +357,201 @@ async def api_tts(req: TTSRequest) -> Response:
         return Response(content=wav, media_type=mime)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc))
+
+
+# ---------------------------------------------------------------------------
+# Suchi — Newspaper Voice & Chat Endpoints
+# ---------------------------------------------------------------------------
+
+
+def _serialize_newspaper_overview(doc: Any) -> dict[str, Any]:
+    return {
+        "doc_id": doc.doc_id,
+        "title": doc.title,
+        "edition": doc.edition,
+        "filename": doc.filename,
+        "page_count": len(doc.pages),
+        "headlines": [h.model_dump() for h in doc.headlines],
+        "pages": [
+            {
+                "page": p.page,
+                "char_count": p.char_count,
+                "preview": p.preview,
+            }
+            for p in doc.pages
+        ],
+    }
+
+
+@app.websocket("/ws/suchi")
+async def ws_suchi(websocket: WebSocket, language: str = Query(default="auto")) -> None:
+    await websocket.accept()
+    try:
+        await run_suchi_voice_session(websocket, language=language)
+    except WebSocketDisconnect:
+        logger.info("WebSocket /ws/suchi disconnected")
+    except Exception as exc:
+        logger.exception("WebSocket /ws/suchi failed: {}", exc)
+
+
+@app.get("/api/suchi/newspaper")
+async def api_suchi_newspaper() -> dict[str, Any]:
+    try:
+        doc = await newspaper_store.get_doc(ensure_headlines=True)
+        return _serialize_newspaper_overview(doc)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/api/suchi/pages/{page_num}/image")
+async def api_suchi_page_image(page_num: int) -> Response:
+    try:
+        img = newspaper_store.render_page_image(page_num)
+        return Response(
+            content=img,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store"},
+        )
+    except IndexError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/api/suchi/pages/{page_num}/text")
+async def api_suchi_page_text(page_num: int) -> dict[str, Any]:
+    doc = newspaper_store.get_doc_sync()
+    if page_num < 1 or page_num > len(doc.pages):
+        raise HTTPException(status_code=404, detail=f"Page {page_num} not found")
+    p = doc.pages[page_num - 1]
+    return p.model_dump()
+
+
+@app.get("/api/suchi/pdf")
+async def api_suchi_pdf() -> Response:
+    doc = newspaper_store.get_doc_sync()
+    return Response(
+        content=doc.pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{doc.filename}"'},
+    )
+
+
+@app.post("/api/suchi/upload")
+async def api_suchi_upload(file: UploadFile = File(...)) -> dict[str, Any]:
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Please upload a PDF file")
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded PDF is empty")
+    try:
+        doc = await newspaper_store.load_uploaded_pdf(content, file.filename)
+        _SUCHI_CHAT_HISTORY.clear()
+        return _serialize_newspaper_overview(doc)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not parse PDF: {exc}")
+
+
+@app.post("/api/suchi/reset")
+async def api_suchi_reset() -> dict[str, Any]:
+    doc = await newspaper_store.reset_to_sample()
+    _SUCHI_CHAT_HISTORY.clear()
+    return _serialize_newspaper_overview(doc)
+
+
+@app.post("/api/suchi/chat")
+async def api_suchi_chat(req: SuchiChatRequest) -> dict[str, Any]:
+    msg = req.message.strip()
+    if not msg:
+        raise HTTPException(status_code=400, detail="message is required")
+
+    doc = await newspaper_store.get_doc(ensure_headlines=True)
+    history = _SUCHI_CHAT_HISTORY.setdefault(req.session_id, [])
+
+    # Detect explicit page reference or search match for viewer synchronization
+    navigate_page: int | None = None
+    page_match = re.search(r"\bpage\s*(?:no\.?|number)?\s*(\d+)\b", msg, flags=re.IGNORECASE)
+    if page_match:
+        cand = int(page_match.group(1))
+        if 1 <= cand <= len(doc.pages):
+            navigate_page = cand
+
+    search_hits = newspaper_store.search_pages(msg)
+    if navigate_page is None and search_hits:
+        navigate_page = search_hits[0]["page"]
+
+    context_text = newspaper_store.build_compact_context(active_page=navigate_page or req.active_page)
+    answer = ""
+
+    if settings.SARVAM_API_KEY:
+        try:
+            system = (
+                "You are Suchi, a helpful, warm multilingual newspaper reading assistant. "
+                "Answer strictly using ONLY the provided newspaper headlines and page texts. "
+                "When asked what news to start with or for headlines, suggest 3-4 major headlines with their page numbers "
+                "and ask whether the user would like a description of any of them. "
+                "When asked for a description or summary of a story, give a clear, engaging summary grounded in the article, "
+                "mentioning key names, places, and facts from the paper, and offer to read more or move to another story. "
+                "Reply in the same language as the user (English, Hinglish, Hindi, Tamil, etc.). "
+                "Use plain conversational text without markdown bolding (**), asterisks, or raw JSON."
+            )
+            messages: list[dict[str, str]] = [
+                {"role": "system", "content": f"{system}\n\n{context_text}"},
+                *history[-8:],
+                {
+                    "role": "user",
+                    "content": (
+                        f"[User is currently viewing Page {req.active_page or 1}]\n{msg}"
+                    ),
+                },
+            ]
+            answer = await sarvam_chat(
+                messages,
+                temperature=0.25,
+                max_tokens=520,
+                reasoning_effort="none",
+            )
+        except Exception as exc:
+            logger.warning("Suchi Sarvam chat fallback: {}", exc)
+
+    if not answer:
+        if search_hits:
+            hit = search_hits[0]
+            answer = f"On Page {hit['page']}, here is what the newspaper reports: {hit['excerpt'][:380]}..."
+        else:
+            top = "\n".join(
+                f"- (Page {h.page}) {h.title}: {h.summary}" for h in doc.headlines[:4]
+            )
+            answer = (
+                f"Here are today's top headlines from {doc.title}:\n{top}\n\n"
+                "Which one would you like a full description of?"
+            )
+
+    # Also infer navigate_page from answer if Sarvam explicitly cites a page
+    if navigate_page is None:
+        ans_page = re.search(r"\bPage\s*(\d+)\b", answer, flags=re.IGNORECASE)
+        if ans_page:
+            cand = int(ans_page.group(1))
+            if 1 <= cand <= len(doc.pages):
+                navigate_page = cand
+
+    history.append({"role": "user", "content": msg})
+    history.append({"role": "assistant", "content": answer})
+    if len(history) > 16:
+        _SUCHI_CHAT_HISTORY[req.session_id] = history[-16:]
+
+    audio_b64: str | None = None
+    if req.include_audio and settings.SARVAM_API_KEY and answer:
+        try:
+            wav_bytes, _ = await synthesize_speech(answer, language=req.language)
+            audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
+        except Exception as exc:
+            logger.warning("Suchi optional TTS failed: {}", exc)
+
+    return {
+        "answer": answer,
+        "navigate_page": navigate_page,
+        "doc_id": doc.doc_id,
+        "headlines": [h.model_dump() for h in doc.headlines],
+        "audio_wav_base64": audio_b64,
+    }

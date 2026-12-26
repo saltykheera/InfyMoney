@@ -10,6 +10,11 @@ export function getVoiceWsUrl(language: string): string {
   return `${base}/ws/voice?language=${encodeURIComponent(language)}`
 }
 
+export function getSuchiWsUrl(language: string): string {
+  const base = VOICE_SERVER_URL.replace(/^http/, "ws").replace(/\/$/, "")
+  return `${base}/ws/suchi?language=${encodeURIComponent(language)}`
+}
+
 export function formatINR(paise: number | undefined | null): string {
   const val = (paise ?? 0) / 100
   return new Intl.NumberFormat("en-IN", {
@@ -370,5 +375,105 @@ export const voiceApi = {
     })
     if (!resp.ok) throw new Error(`TTS failed (${resp.status})`)
     return resp.blob()
+  },
+}
+
+export type NewspaperHeadline = {
+  id: string
+  title: string
+  summary: string
+  page: number
+  section: string
+}
+
+export type NewspaperPageMeta = {
+  page: number
+  char_count: number
+  preview: string
+}
+
+export type NewspaperOverview = {
+  doc_id: string
+  title: string
+  edition: string
+  filename: string
+  page_count: number
+  headlines: NewspaperHeadline[]
+  pages: NewspaperPageMeta[]
+}
+
+export const suchiApi = {
+  getNewspaper: async (): Promise<NewspaperOverview> => {
+    const resp = await fetch(`${VOICE_SERVER_URL}/api/suchi/newspaper`, {
+      cache: "no-store",
+    })
+    if (!resp.ok) throw new Error(`Newspaper load failed (${resp.status})`)
+    return resp.json()
+  },
+  getPageImageUrl: (page: number, docId: string): string =>
+    `${VOICE_SERVER_URL}/api/suchi/pages/${page}/image?v=${encodeURIComponent(docId)}`,
+  getPdfUrl: (docId: string): string =>
+    `${VOICE_SERVER_URL}/api/suchi/pdf?v=${encodeURIComponent(docId)}`,
+  getPageText: async (page: number) => {
+    const resp = await fetch(
+      `${VOICE_SERVER_URL}/api/suchi/pages/${page}/text`,
+      { cache: "no-store" }
+    )
+    if (!resp.ok) throw new Error(`Page text failed (${resp.status})`)
+    return resp.json() as Promise<{
+      page: number
+      text: string
+      char_count: number
+      preview: string
+    }>
+  },
+  uploadPdf: async (file: File): Promise<NewspaperOverview> => {
+    const form = new FormData()
+    form.append("file", file)
+    const resp = await fetch(`${VOICE_SERVER_URL}/api/suchi/upload`, {
+      method: "POST",
+      body: form,
+    })
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}))
+      throw new Error(err?.detail || `Upload failed (${resp.status})`)
+    }
+    return resp.json()
+  },
+  resetSample: async (): Promise<NewspaperOverview> => {
+    const resp = await fetch(`${VOICE_SERVER_URL}/api/suchi/reset`, {
+      method: "POST",
+    })
+    if (!resp.ok) throw new Error(`Reset failed (${resp.status})`)
+    return resp.json()
+  },
+  chat: async (
+    message: string,
+    opts?: {
+      language?: string
+      includeAudio?: boolean
+      sessionId?: string
+      activePage?: number
+    }
+  ) => {
+    const resp = await fetch(`${VOICE_SERVER_URL}/api/suchi/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        message,
+        language: opts?.language,
+        include_audio: opts?.includeAudio ?? false,
+        session_id: opts?.sessionId ?? "suchi-default",
+        active_page: opts?.activePage,
+      }),
+    })
+    if (!resp.ok) throw new Error(`Suchi server error (${resp.status})`)
+    return resp.json() as Promise<{
+      answer: string
+      navigate_page?: number | null
+      doc_id: string
+      headlines: NewspaperHeadline[]
+      audio_wav_base64?: string | null
+    }>
   },
 }

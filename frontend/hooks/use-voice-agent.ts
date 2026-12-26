@@ -13,6 +13,7 @@ export type TranscriptEvent = {
 
 type UseVoiceAgentOptions = {
   language: string
+  wsUrlBuilder?: (language: string) => string
   onTranscript?: (ev: TranscriptEvent) => void
   onDraftExpenses?: (
     drafts: DraftExpense[],
@@ -22,6 +23,7 @@ type UseVoiceAgentOptions = {
   onConfirmationStage?: (pendingId: string, stage: "confirm_2") => void
   onDraftSaved?: (pendingId: string, summary?: string) => void
   onDraftDiscarded?: (pendingId: string) => void
+  onNavigatePage?: (page: number) => void
   onToolEvent?: (tool: string, summary: string) => void
   onError?: (message: string) => void
 }
@@ -55,11 +57,13 @@ function rmsVolume(samples: Float32Array): number {
 
 export function useVoiceAgent({
   language,
+  wsUrlBuilder = getVoiceWsUrl,
   onTranscript,
   onDraftExpenses,
   onConfirmationStage,
   onDraftSaved,
   onDraftDiscarded,
+  onNavigatePage,
   onToolEvent,
   onError,
 }: UseVoiceAgentOptions) {
@@ -83,6 +87,7 @@ export function useVoiceAgent({
     onConfirmationStage,
     onDraftSaved,
     onDraftDiscarded,
+    onNavigatePage,
     onToolEvent,
     onError,
   })
@@ -93,6 +98,7 @@ export function useVoiceAgent({
       onConfirmationStage,
       onDraftSaved,
       onDraftDiscarded,
+      onNavigatePage,
       onToolEvent,
       onError,
     }
@@ -102,6 +108,7 @@ export function useVoiceAgent({
     onConfirmationStage,
     onDraftSaved,
     onDraftDiscarded,
+    onNavigatePage,
     onToolEvent,
     onError,
   ])
@@ -205,7 +212,7 @@ export function useVoiceAgent({
       audioCtxRef.current = ctx
       await ctx.resume()
 
-      const ws = new WebSocket(getVoiceWsUrl(language))
+      const ws = new WebSocket(wsUrlBuilder(language))
       ws.binaryType = "arraybuffer"
       wsRef.current = ws
 
@@ -264,6 +271,8 @@ export function useVoiceAgent({
               callbacksRef.current.onDraftSaved?.(msg.pending_id, msg.summary)
             } else if (msg.type === "draft_discarded") {
               callbacksRef.current.onDraftDiscarded?.(msg.pending_id)
+            } else if (msg.type === "navigate_page" && typeof msg.page === "number") {
+              callbacksRef.current.onNavigatePage?.(msg.page)
             } else if (msg.type === "tool_event") {
               callbacksRef.current.onToolEvent?.(msg.tool, msg.summary)
             } else if (msg.type === "error") {
@@ -291,7 +300,7 @@ export function useVoiceAgent({
       )
       disconnect()
     }
-  }, [connected, connecting, language, disconnect, schedulePCM24k, stopPlayback])
+  }, [connected, connecting, language, wsUrlBuilder, disconnect, schedulePCM24k, stopPlayback])
 
   useEffect(() => {
     return () => {
