@@ -199,14 +199,10 @@ async def api_chat(req: ChatRequest) -> dict[str, Any]:
     elif pending.current and _YES_RE.match(msg):
         res = await pending.advance_confirmation(force_ui_approve=False)
         status = res.get("status")
-        if status == "requires_second_confirmation":
-            pending_id = res.get("pending_id")
-            confirmation_stage = "confirm_2"
-            answer = f"Just to double-confirm (2/2): {res.get('summary')}. Say yes again to save it to your ledger."
-        elif status == "committed":
+        if status == "committed":
             saved_pending_id = res.get("pending_id")
             confirmation_stage = "committed"
-            answer = f"Done! Saved to your ledger: {res.get('summary')}."
+            answer = "Done! Saved to your ledger."
         else:
             answer = f"Could not save right now: {res.get('result') or res.get('message')}"
 
@@ -259,7 +255,7 @@ async def api_chat(req: ChatRequest) -> dict[str, Any]:
             confirmation_stage = "confirm_1"
             answer = (
                 f"Prepared {len(extracted)} draft entr{'y' if len(extracted) == 1 else 'ies'} ({extractor}): "
-                f"{summary}. Confirm once to proceed (or tap Approve)."
+                f"{summary}. Confirm to save (or tap Approve)."
             )
 
     # 4. Grounded Q&A via Sarvam 105B with REAL recent transactions included!

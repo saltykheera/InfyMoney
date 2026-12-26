@@ -1,4 +1,7 @@
 import asyncio
+from unittest.mock import AsyncMock
+
+from app.pending import PendingActionState
 from app.sarvam_rest import heuristic_extract_expenses
 from app.serializer import BrowserPCMSerializer
 from pipecat.frames.frames import (
@@ -36,7 +39,34 @@ def test_serializer_pcm_roundtrip():
     assert '"talking"' in events[0]
 
 
+def test_single_confirmation_commits_on_first_yes():
+    mock_client = AsyncMock()
+    mock_client.resolve_account_id.return_value = "acc_1"
+    mock_client.resolve_category_id.return_value = "cat_1"
+    mock_client.create_transaction.return_value = {"id": "tx_1"}
+
+    state = PendingActionState(mock_client)
+    state.next_turn()
+    state.stage(
+        kind="transactions",
+        summary="Chai ₹20 (Snacks)",
+        payload={},
+        drafts=[{"description": "Chai", "amount_paise": 2000, "category": "Snacks"}],
+    )
+
+    # Same-turn auto-confirm is blocked
+    same_turn = asyncio.run(state.advance_confirmation(force_ui_approve=False))
+    assert same_turn["status"] == "requires_confirmation"
+
+    # Next turn user says yes -> commits immediately on single confirmation
+    state.next_turn()
+    committed = asyncio.run(state.advance_confirmation(force_ui_approve=False))
+    assert committed["status"] == "committed"
+    assert state.current is None
+
+
 if __name__ == "__main__":
     test_hinglish_multi_expense_extraction()
     test_serializer_pcm_roundtrip()
+    test_single_confirmation_commits_on_first_yes()
     print("voice-agent-server unit tests PASSED")

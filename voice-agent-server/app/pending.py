@@ -23,12 +23,11 @@ class PendingAction:
 
 
 class PendingActionState:
-    """Server-enforced DOUBLE CONFIRMATION state machine for every write action.
+    """Server-enforced SINGLE CONFIRMATION state machine for every write action.
 
     No transaction, budget, goal, allocation, or reversal can mutate SQLite until:
       1. It is prepared (confirm_count = 0)
-      2. The user confirms a FIRST time on a new turn (confirm_count = 1)
-      3. The user confirms a SECOND time on another new turn (confirm_count = 2 -> executes!)
+      2. The user confirms ONCE on a new turn (or clicks Approve in UI -> executes!)
     """
 
     def __init__(self, client: MoneyBackendClient | None = None):
@@ -80,47 +79,23 @@ class PendingActionState:
         action = self.current
 
         if not force_ui_approve:
-            # Block LLM from calling confirm in the same turn that created it or twice in one turn!
-            if action.confirm_count == 0 and self.turn_counter <= action.created_turn:
+            # Block LLM from calling confirm in the same turn that created it!
+            if self.turn_counter <= action.created_turn:
                 return {
-                    "status": "requires_first_confirmation",
+                    "status": "requires_confirmation",
                     "pending_id": action.id,
                     "summary": action.summary,
                     "confirmation_step": 0,
                     "message": (
-                        f"Ask the user to confirm FIRST: {action.summary}. "
-                        "Do NOT call confirm_pending_action again until the user replies."
-                    ),
-                }
-
-            if action.last_confirm_turn == self.turn_counter:
-                return {
-                    "status": "requires_second_confirmation",
-                    "pending_id": action.id,
-                    "summary": action.summary,
-                    "confirmation_step": action.confirm_count,
-                    "message": (
-                        f"Already recorded step {action.confirm_count}/2 on this turn. "
-                        f"Wait for the user's explicit final yes before saving: {action.summary}"
+                        f"Ask the user to confirm once: {action.summary}. "
+                        "Do NOT call confirm_pending_action until the user replies."
                     ),
                 }
 
             action.confirm_count += 1
             action.last_confirm_turn = self.turn_counter
 
-            if action.confirm_count < 2:
-                return {
-                    "status": "requires_second_confirmation",
-                    "pending_id": action.id,
-                    "summary": action.summary,
-                    "confirmation_step": 1,
-                    "message": (
-                        f"First confirmation received (1 of 2). Read back exact details and ask for "
-                        f"FINAL confirmation before writing to the database: {action.summary}"
-                    ),
-                }
-
-        # confirm_count >= 2 (or explicit UI Approve button) -> COMMIT TO DATABASE!
+        # Confirmed once (or explicit UI Approve button) -> COMMIT TO DATABASE!
         result = await self._execute(action)
         if "error" not in result and not result.get("errors"):
             self.current = None

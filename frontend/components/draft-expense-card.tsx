@@ -57,8 +57,6 @@ export function DraftExpenseCard({
       : externalStatus === "approved" || externalStatus === "discarded"
         ? externalStatus
         : "pending"
-  const awaitingFinalConfirm =
-    status === "pending" && externalStatus === "confirm_2"
 
   const totalPaise = items.reduce((acc, d) => acc + (d.amount_paise || 0), 0)
 
@@ -134,18 +132,11 @@ export function DraftExpenseCard({
               <Badge variant="secondary" className="h-4 px-1.5 text-[10px] tabular-nums">
                 {formatINR(totalPaise)}
               </Badge>
-              {awaitingFinalConfirm && (
-                <Badge variant="outline" className="h-4 border-amber-400 px-1.5 text-[10px] text-amber-700">
-                  Confirm 2/2
-                </Badge>
-              )}
             </ItemTitle>
             <ItemDescription className="truncate text-[11px]">
-              {awaitingFinalConfirm
-                ? "Say yes again to confirm or tap Approve."
-                : items
-                    .map((d) => `${d.description} (${formatINR(d.amount_paise)})`)
-                    .join(" · ")}
+              {items
+                .map((d) => `${d.description} (${formatINR(d.amount_paise)})`)
+                .join(" · ")}
             </ItemDescription>
           </ItemContent>
         </div>

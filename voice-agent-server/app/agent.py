@@ -129,13 +129,11 @@ VOICE_SYSTEM_PROMPT = (
     "Keep replies to one or two short sentences in the same language the user speaks (Hinglish, Hindi, Tamil, or English). "
     "ALWAYS call tools for real database actions and queries — NEVER guess or invent transactions, balances, or confirmation status. "
     "When the user asks for recent or last transactions (e.g. 'last 5 transactions', 'pichhle kharche'), ALWAYS call get_recent_transactions. "
-    "DOUBLE CONFIRMATION RULE FOR ALL CREATES/WRITES: "
+    "SINGLE CONFIRMATION RULE FOR ALL CREATES/WRITES: "
     "1) To add expenses, create a budget, create a goal, allocate to a goal, or reverse a transaction, call the matching draft/prepare tool first. "
-    "2) Read back the exact amount, item/name, category, and total, and ask for the FIRST confirmation. "
-    "3) When the user says yes/haan/ok the FIRST time, call confirm_pending_action. If the tool returns requires_second_confirmation, "
-    "read back the summary again and ask for FINAL double confirmation ('Are you sure you want to save this?'). "
-    "4) When the user says yes/haan/pakka/confirm the SECOND time, call confirm_pending_action again to actually save to the database. "
-    "5) Only say something is saved AFTER confirm_pending_action returns status='committed'. "
+    "2) Read back the exact amount, item/name, category, and total ONCE, and ask for confirmation ('Should I save this?'). "
+    "3) When the user says yes/haan/ok, call confirm_pending_action to save to the database. "
+    "4) After confirm_pending_action returns status='committed', reply briefly (e.g. 'Done, saved.') — DO NOT repeat the items or ledger details again. "
     "If the user says no/cancel/mat save karo, call discard_pending_action."
 )
 
@@ -154,7 +152,7 @@ def _build_tools() -> ToolsSchema:
             ),
             FunctionSchema(
                 name="draft_expenses",
-                description="Extract one or more spoken expenses or income items into pending drafts (requires double confirmation before saving).",
+                description="Extract one or more spoken expenses or income items into pending drafts (requires one user confirmation before saving).",
                 properties={
                     "raw_text": {"type": "string", "description": "Exact sentence describing what the user spent or earned."},
                 },
@@ -162,7 +160,7 @@ def _build_tools() -> ToolsSchema:
             ),
             FunctionSchema(
                 name="prepare_create_budget",
-                description="Stage a new monthly budget schedule for double confirmation before saving.",
+                description="Stage a new monthly budget schedule for confirmation before saving.",
                 properties={
                     "category_name": {"type": "string", "description": "Category name or 'Overall'."},
                     "cap_rupees": {"type": "number", "description": "Monthly budget cap in INR rupees."},
@@ -173,7 +171,7 @@ def _build_tools() -> ToolsSchema:
             ),
             FunctionSchema(
                 name="prepare_create_goal",
-                description="Stage a new savings goal for double confirmation before saving.",
+                description="Stage a new savings goal for confirmation before saving.",
                 properties={
                     "name": {"type": "string"},
                     "target_rupees": {"type": "number"},
@@ -184,7 +182,7 @@ def _build_tools() -> ToolsSchema:
             ),
             FunctionSchema(
                 name="prepare_allocate_goal",
-                description="Stage allocating money to an existing savings goal for double confirmation.",
+                description="Stage allocating money to an existing savings goal for confirmation.",
                 properties={
                     "goal_name": {"type": "string"},
                     "amount_rupees": {"type": "number"},
@@ -193,7 +191,7 @@ def _build_tools() -> ToolsSchema:
             ),
             FunctionSchema(
                 name="prepare_reverse_transaction",
-                description="Stage reversing a transaction (or the latest transaction if omitted) for double confirmation.",
+                description="Stage reversing a transaction (or the latest transaction if omitted) for confirmation.",
                 properties={
                     "transaction_id": {"type": "string"},
                     "reason": {"type": "string"},
@@ -202,7 +200,7 @@ def _build_tools() -> ToolsSchema:
             ),
             FunctionSchema(
                 name="confirm_pending_action",
-                description="Advance confirmation for the currently pending draft/action. Requires TWO separate user confirmations before committing to SQLite.",
+                description="Confirm and commit the currently pending draft/action to SQLite after the user says yes.",
                 properties={},
                 required=[],
             ),
@@ -447,7 +445,7 @@ async def run_voice_session(websocket: WebSocket, language: str | None = None) -
             }
         )
         await send_event(
-            {"type": "tool_event", "tool": "draft_expenses", "summary": f"Staged {len(draft_dicts)} draft(s) (confirm 0/2)"}
+            {"type": "tool_event", "tool": "draft_expenses", "summary": f"Staged {len(draft_dicts)} draft(s)"}
         )
         await params.result_callback(
             {
@@ -456,8 +454,8 @@ async def run_voice_session(websocket: WebSocket, language: str | None = None) -
                 "total_rupees": total_rs,
                 "summary": summary,
                 "confirmation_step": 0,
-                "status": "awaiting_first_confirmation",
-                "instruction": "Read back the exact summary and ask for FIRST confirmation. Do NOT save yet.",
+                "status": "awaiting_confirmation",
+                "instruction": "Read back the exact summary once and ask for confirmation. Do NOT save yet.",
             }
         )
 
@@ -559,10 +557,14 @@ async def run_voice_session(websocket: WebSocket, language: str | None = None) -
                     "summary": res.get("summary"),
                 }
             )
-            await send_event({"type": "tool_event", "tool": "confirm_pending_action", "summary": "Saved to database (2/2 confirmed)"})
+            await send_event({"type": "tool_event", "tool": "confirm_pending_action", "summary": "Saved to database"})
         elif status == "error":
             await send_event({"type": "error", "message": f"Save failed: {res.get('result')}"})
-        await params.result_callback(res)
+        # Avoid repeating the full ledger summary back to the LLM on commit
+        if status == "committed":
+            await params.result_callback({"status": "committed", "instruction": "Reply briefly ('Done, saved.') without repeating the items."})
+        else:
+            await params.result_callback(res)
 
     async def handle_discard_pending(params: FunctionCallParams) -> None:
         prev = pending.discard()

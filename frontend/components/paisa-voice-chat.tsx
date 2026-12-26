@@ -139,18 +139,18 @@ export function PaisaVoiceChat() {
   const handleDraftExpenses = useCallback(
     (drafts: DraftExpense[], _sourceText?: string, pendingId?: string) => {
       if (!drafts.length) return
-      pushTask(`Prepared ${drafts.length} draft(s)`, "pending", "Confirm 0/2")
+      pushTask(`Prepared ${drafts.length} draft(s)`, "pending", "Awaiting confirmation")
       appendMessage({
         role: "assistant",
-        text: `Review ${drafts.length} extracted ${drafts.length === 1 ? "entry" : "entries"} — say yes twice or tap Approve to save.`,
+        text: `Review ${drafts.length} extracted ${drafts.length === 1 ? "entry" : "entries"} — say yes or tap Approve to save.`,
         reasoning: [
           "Transcribed input and parsed integer-paise amounts",
           "Classified categories without inventing payment methods",
-          "Server-enforced double confirmation required before saving",
+          "Single confirmation required before saving",
         ],
         tasks: [
           { id: "t1", label: "Extract structured drafts", status: "done" },
-          { id: "t2", label: "Await double confirmation", status: "pending" },
+          { id: "t2", label: "Await confirmation", status: "pending" },
         ],
         drafts,
         pendingId,
@@ -253,7 +253,7 @@ export function PaisaVoiceChat() {
       }
       const hasDrafts = Boolean(res.drafts && res.drafts.length > 0)
       if (hasDrafts) {
-        pushTask(`Confirm ${res.drafts.length} draft(s) (0/2)`, "pending")
+        pushTask(`Confirm ${res.drafts.length} draft(s)`, "pending")
       }
       appendMessage({
         role: "assistant",
@@ -265,7 +265,7 @@ export function PaisaVoiceChat() {
           ? [
               "Detected spending log statement",
               "Extracted amounts in exact integer paise via Sarvam 105B",
-              "Double confirmation required — ledger untouched",
+              "Confirmation required — ledger untouched",
             ]
           : [
               "Loaded recent transactions, daily, monthly, budget, and goal aggregates",
@@ -275,7 +275,7 @@ export function PaisaVoiceChat() {
         tasks: hasDrafts
           ? [
               { id: `${runId}-a`, label: "Parsed expense drafts", status: "done" },
-              { id: `${runId}-b`, label: "Pending double confirmation", status: "pending" },
+              { id: `${runId}-b`, label: "Pending confirmation", status: "pending" },
             ]
           : [{ id: `${runId}-a`, label: "Checked recent ledger & totals", status: "done" }],
       })

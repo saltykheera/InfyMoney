@@ -22,4 +22,7 @@ frontend/out/
 
 # OS / misc
 .DS_Store
+*.pem
+.vercel
+**/.vercel
 Times of India_TOIDelhiBS-Delhi_20261226.pdf
