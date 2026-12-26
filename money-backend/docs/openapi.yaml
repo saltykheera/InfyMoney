@@ -1,0 +1,107 @@
+openapi: 3.1.0
+info:
+  title: PaisaLens Money Backend API
+  version: 1.0.0
+  description: >
+    Personal money-management, accounting, scheduled-budget, and savings-goal
+    API backed by SQLite with integer-paise precision, idempotent writes,
+    immutable reversals, and an MCP server.
+servers:
+  - url: http://localhost:8080
+security:
+  - bearerAuth: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+paths:
+  /healthz:
+    get:
+      security: []
+      summary: Health check
+      responses: { "200": { description: OK } }
+  /v1/accounts:
+    get:
+      summary: List accounts with net integer-paise balances
+      responses: { "200": { description: Account list } }
+    post:
+      summary: Create account
+      responses: { "201": { description: Created } }
+  /v1/categories:
+    get:
+      summary: List categories
+      responses: { "200": { description: Category list } }
+    post:
+      summary: Create category
+      responses: { "201": { description: Created } }
+  /v1/transactions:
+    get:
+      summary: Search/list transactions with cursor pagination and updated_since sync filter
+      responses: { "200": { description: Transaction list } }
+    post:
+      summary: Create transaction (supports items[], dry_run, Idempotency-Key, soft/hard caps)
+      responses:
+        "200": { description: Dry-run preview }
+        "201": { description: Created }
+        "409": { description: Idempotency conflict }
+        "422": { description: Hard budget cap exceeded }
+  /v1/transactions/{id}/reverse:
+    post:
+      summary: Create immutable REVERSAL entry
+      responses: { "201": { description: Reversed } }
+  /v1/summary/daily:
+    get:
+      summary: Daily summary (?date=YYYY-MM-DD)
+      responses: { "200": { description: Daily totals and item breakdown } }
+  /v1/summary/period:
+    get:
+      summary: Period summary with prior-period comparison (?from=YYYY-MM-DD&to=YYYY-MM-DD)
+      responses: { "200": { description: Period summary } }
+  /v1/budgets:
+    post:
+      summary: Create scheduled budget
+      responses: { "201": { description: Created } }
+  /v1/budgets/status:
+    get:
+      summary: Budget status (?period=YYYY-MM)
+      responses: { "200": { description: Burn rate, remaining daily allowance, drift flags } }
+  /v1/budgets/close-cycle:
+    post:
+      summary: Idempotent cycle close with rollover/sweep
+      responses: { "200": { description: Cycle close result } }
+  /v1/goals:
+    get:
+      summary: List savings goals
+      responses: { "200": { description: Goals list } }
+    post:
+      summary: Create savings goal
+      responses: { "201": { description: Created } }
+  /v1/goals/{id}/allocate:
+    post:
+      summary: Allocate paise to a savings goal
+      responses: { "200": { description: Allocation result } }
+  /v1/goals/simulate:
+    post:
+      summary: Stateless sinking-fund simulation
+      responses: { "200": { description: Projection & catch-up delta } }
+  /v1/safe-to-spend:
+    get:
+      summary: Compute safe-to-spend balance
+      responses: { "200": { description: Safe-to-spend breakdown } }
+  /v1/affordability/check:
+    post:
+      summary: Check whether an upcoming purchase fits safe-to-spend
+      responses: { "200": { description: Verdict and explanation } }
+  /v1/savings/simulate:
+    post:
+      summary: Baseline-grounded savings what-if simulator
+      responses: { "200": { description: Monthly and annual projections } }
+  /v1/insights:
+    get:
+      summary: Data-grounded spending insights
+      responses: { "200": { description: Insights list } }
+  /v1/audit:
+    get:
+      summary: Immutable audit log (USER vs MCP_AGENT)
+      responses: { "200": { description: Audit entries } }

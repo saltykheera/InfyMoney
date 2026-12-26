@@ -1,0 +1,25 @@
+# Secrets & local env
+.env
+.env.local
+**/.env
+**/.env.local
+
+# Databases
+*.db
+*.db-shm
+*.db-wal
+money-backend/data/
+
+# Python
+**/.venv/
+**/__pycache__/
+*.pyc
+
+# Node / Next.js
+**/node_modules/
+frontend/.next/
+frontend/out/
+
+# OS / misc
+.DS_Store
+Times of India_TOIDelhiBS-Delhi_20261226.pdf

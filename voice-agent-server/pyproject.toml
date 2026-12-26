@@ -1,0 +1,20 @@
+[project]
+name = "paisa-voice-agent-server"
+version = "0.1.0"
+description = "FastAPI + Pipecat + Sarvam AI voice agent server for PaisaLens"
+requires-python = ">=3.11"
+dependencies = [
+    "pipecat-ai[sarvam]>=1.18",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "httpx>=0.27",
+    "python-dotenv>=1.0",
+    "loguru>=0.7",
+    "pydantic>=2.7",
+    "python-multipart>=0.0.9",
+    "websockets>=12.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
