@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from typing import Any, Awaitable, Callable
 
 from fastapi import WebSocket
@@ -36,6 +37,7 @@ from pipecat.turns.user_stop import ExternalUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
+from .audit_store import audit_store
 from .config import DEFAULT_VOICES_BY_LANG, settings
 from .newspaper import newspaper_store
 from .serializer import BrowserPCMSerializer
@@ -44,12 +46,25 @@ from .serializer import BrowserPCMSerializer
 class SuchiSTTObserver(BaseObserver):
     """Logs STT transcripts for Suchi newspaper voice sessions."""
 
+    def __init__(self, session_id: str):
+        super().__init__()
+        self._session_id = session_id
+
     async def on_push_frame(self, data: FramePushed) -> None:
         if not isinstance(data.source, SarvamRealtimeSTTService):
             return
         frame = data.frame
         if not isinstance(frame, TranscriptionFrame):
             return
+        text = (frame.text or "").strip()
+        if text:
+            audit_store.log_event(
+                session_id=self._session_id,
+                app="suchi",
+                role="user",
+                event_type="stt_final",
+                content=text,
+            )
         result = frame.result or {}
         logger.info(
             "suchi.stt request_id={} lang={} text={!r}",
@@ -62,9 +77,10 @@ class SuchiSTTObserver(BaseObserver):
 class SuchiAssistantTranscriptObserver(BaseObserver):
     """Streams Suchi's spoken reply text chunks to the browser UI over the WebSocket."""
 
-    def __init__(self, send_event: Callable[[dict[str, Any]], Awaitable[None]]):
+    def __init__(self, send_event: Callable[[dict[str, Any]], Awaitable[None]], session_id: str):
         super().__init__()
         self._send_event = send_event
+        self._session_id = session_id
         self._buffer = ""
 
     async def on_push_frame(self, data: FramePushed) -> None:
@@ -84,6 +100,13 @@ class SuchiAssistantTranscriptObserver(BaseObserver):
             final_text = self._buffer.strip()
             self._buffer = ""
             if final_text:
+                audit_store.log_event(
+                    session_id=self._session_id,
+                    app="suchi",
+                    role="assistant",
+                    event_type="llm_final",
+                    content=final_text,
+                )
                 await self._send_event(
                     {
                         "type": "transcript",
@@ -156,6 +179,8 @@ async def run_suchi_voice_session(websocket: WebSocket, language: str | None = N
         return
 
     doc = await newspaper_store.get_doc(ensure_headlines=True)
+    session_id = f"suchi_voice_{uuid.uuid4().hex[:10]}"
+    audit_store.start_session(session_id, app="suchi", language=language or settings.SARVAM_DEFAULT_LANGUAGE)
 
     tts_lang = language if language and language != "auto" else settings.SARVAM_DEFAULT_LANGUAGE
     stt_lang = None if not language or language == "auto" else language
@@ -338,8 +363,8 @@ async def run_suchi_voice_session(websocket: WebSocket, language: str | None = N
         ),
         observers=[
             MetricsLogObserver(),
-            SuchiSTTObserver(),
-            SuchiAssistantTranscriptObserver(send_event),
+            SuchiSTTObserver(session_id),
+            SuchiAssistantTranscriptObserver(send_event, session_id),
         ],
         processor_unusable_policy=ProcessorUnusablePolicy.END,
     )
@@ -366,6 +391,7 @@ async def run_suchi_voice_session(websocket: WebSocket, language: str | None = N
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(transport, client):
         logger.info("Suchi voice client disconnected")
+        audit_store.end_session(session_id)
         await runner.cancel()
 
     try:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from datetime import date
 from typing import Any, Awaitable, Callable
 
@@ -38,6 +39,7 @@ from pipecat.turns.user_stop import ExternalUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
+from .audit_store import audit_store
 from .config import DEFAULT_VOICES_BY_LANG, settings
 from .money_client import money_client
 from .pending import PendingActionState
@@ -63,11 +65,12 @@ def install_tts_request_id_sink() -> None:
 
 
 class TurnTrackingObserver(BaseObserver):
-    """Logs STT request IDs AND increments PendingActionState turn counter on each final user utterance."""
+    """Logs STT request IDs, increments PendingActionState turn counter, and audits user turns."""
 
-    def __init__(self, pending: PendingActionState):
+    def __init__(self, pending: PendingActionState, session_id: str):
         super().__init__()
         self._pending = pending
+        self._session_id = session_id
 
     async def on_push_frame(self, data: FramePushed) -> None:
         if not isinstance(data.source, SarvamRealtimeSTTService):
@@ -78,6 +81,15 @@ class TurnTrackingObserver(BaseObserver):
         text = (frame.text or "").strip()
         if text:
             self._pending.next_turn()
+            audit_store.log_event(
+                session_id=self._session_id,
+                app="paisa",
+                turn=self._pending.turn_counter,
+                role="user",
+                event_type="stt_final",
+                content=text,
+                metadata={"language": (frame.result or {}).get("language"), "request_id": (frame.result or {}).get("request_id")},
+            )
         result = frame.result or {}
         logger.info(
             "sarvam.stt request_id={} lang={} turn={} text={!r}",
@@ -89,11 +101,18 @@ class TurnTrackingObserver(BaseObserver):
 
 
 class AssistantTranscriptObserver(BaseObserver):
-    """Streams assistant reply text chunks to the browser UI over the WebSocket."""
+    """Streams assistant reply text chunks to the browser UI and audits final replies."""
 
-    def __init__(self, send_event: Callable[[dict[str, Any]], Awaitable[None]]):
+    def __init__(
+        self,
+        send_event: Callable[[dict[str, Any]], Awaitable[None]],
+        session_id: str,
+        pending: PendingActionState,
+    ):
         super().__init__()
         self._send_event = send_event
+        self._session_id = session_id
+        self._pending = pending
         self._buffer = ""
 
     async def on_push_frame(self, data: FramePushed) -> None:
@@ -113,6 +132,14 @@ class AssistantTranscriptObserver(BaseObserver):
             final_text = self._buffer.strip()
             self._buffer = ""
             if final_text:
+                audit_store.log_event(
+                    session_id=self._session_id,
+                    app="paisa",
+                    turn=self._pending.turn_counter,
+                    role="assistant",
+                    event_type="llm_final",
+                    content=final_text,
+                )
                 await self._send_event(
                     {
                         "type": "transcript",
@@ -123,19 +150,23 @@ class AssistantTranscriptObserver(BaseObserver):
                 )
 
 
-VOICE_SYSTEM_PROMPT = (
-    "You are PaisaLens, a concise voice-first personal finance assistant for India. "
-    "Respond in natural spoken language. Never use markdown, bullet points, or emoji. "
-    "Keep replies to one or two short sentences in the same language the user speaks (Hinglish, Hindi, Tamil, or English). "
-    "ALWAYS call tools for real database actions and queries — NEVER guess or invent transactions, balances, or confirmation status. "
-    "When the user asks for recent or last transactions (e.g. 'last 5 transactions', 'pichhle kharche'), ALWAYS call get_recent_transactions. "
-    "SINGLE CONFIRMATION RULE FOR ALL CREATES/WRITES: "
-    "1) To add expenses, create a budget, create a goal, allocate to a goal, or reverse a transaction, call the matching draft/prepare tool first. "
-    "2) Read back the exact amount, item/name, category, and total ONCE, and ask for confirmation ('Should I save this?'). "
-    "3) When the user says yes/haan/ok, call confirm_pending_action to save to the database. "
-    "4) After confirm_pending_action returns status='committed', reply briefly (e.g. 'Done, saved.') — DO NOT repeat the items or ledger details again. "
-    "If the user says no/cancel/mat save karo, call discard_pending_action."
-)
+def _build_voice_system_prompt() -> str:
+    today_iso = date.today().isoformat()
+    return (
+        f"Today is {today_iso}. You are PaisaLens, a concise voice-first personal finance assistant for India. "
+        "Respond in natural spoken language. Never use markdown, bullet points, newlines, or emoji. "
+        "Keep every reply to 1 or 2 short sentences in ONE language matching the user (never ask the same question twice in English and Hindi). "
+        "Never repeat what you already said. All *_rupees fields are already in INR rupees. "
+        "ALWAYS call tools for real database actions and queries — NEVER guess or invent transactions, balances, or confirmation status. "
+        "When the user asks for recent transactions, ALWAYS call get_recent_transactions. "
+        "SINGLE CONFIRMATION RULE: "
+        "1) As soon as the user asks to log an expense, create a goal, create a budget, allocate to a goal, or reverse a transaction, "
+        "CALL the matching draft/prepare tool IMMEDIATELY on that turn — never pretend to draft in text without calling the tool. "
+        "2) State the item, amount, and deadline ONCE in one short sentence and ask once to confirm (e.g. 'Save goal Essentials 10K for 10,000 rupees by 31 January 2027?'). "
+        "3) When the user says yes/haan/ok/save, call confirm_pending_action. "
+        "4) After confirm_pending_action returns status='committed', say ONLY 'Done, saved.' (or 'Save ho gaya.') — NEVER repeat the item, amount, or ledger details. "
+        "If the user says no/cancel, call discard_pending_action."
+    )
 
 
 def _build_tools() -> ToolsSchema:
@@ -259,6 +290,21 @@ def _build_tools() -> ToolsSchema:
     )
 
 
+def _paise_to_rupees_view(obj: Any) -> Any:
+    """Recursively convert *_paise fields into *_rupees so the LLM never misreads paise as rupees."""
+    if isinstance(obj, list):
+        return [_paise_to_rupees_view(item) for item in obj]
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if k.endswith("_paise") and isinstance(v, (int, float)):
+                out[k[:-6] + "_rupees"] = round(v / 100, 2)
+            else:
+                out[k] = _paise_to_rupees_view(v)
+        return out
+    return obj
+
+
 def _format_tx_for_llm(txs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out = []
     for t in txs:
@@ -293,6 +339,9 @@ async def run_voice_session(websocket: WebSocket, language: str | None = None) -
     tts_voice = DEFAULT_VOICES_BY_LANG.get(tts_lang, settings.SARVAM_TTS_VOICE)
 
     pending = PendingActionState(money_client)
+    session_id = f"voice_{uuid.uuid4().hex[:10]}"
+    audit_store.start_session(session_id, app="paisa", language=tts_lang)
+    system_prompt = _build_voice_system_prompt()
 
     async def send_event(payload: dict[str, Any]) -> None:
         try:
@@ -344,8 +393,8 @@ async def run_voice_session(websocket: WebSocket, language: str | None = None) -
         settings=SarvamLLMService.Settings(
             model=settings.SARVAM_LLM_MODEL,
             reasoning_effort=settings.SARVAM_REASONING_EFFORT,
-            system_instruction=VOICE_SYSTEM_PROMPT,
-            max_tokens=320,
+            system_instruction=system_prompt,
+            max_tokens=220,
         ),
     )
 
@@ -386,29 +435,34 @@ async def run_voice_session(websocket: WebSocket, language: str | None = None) -
             start = date.today().replace(day=1).isoformat()
             data = await money_client.get_period_summary(start, date.today().isoformat())
         await send_event({"type": "tool_event", "tool": "get_spending_summary", "summary": f"Checked {scope} spending"})
-        await params.result_callback(data)
+        audit_store.log_event(
+            session_id=session_id, app="paisa", turn=pending.turn_counter,
+            role="tool", event_type="tool_call", tool_name="get_spending_summary",
+            content=f"scope={scope}",
+        )
+        await params.result_callback(_paise_to_rupees_view(data))
 
     async def handle_safe_to_spend(params: FunctionCallParams) -> None:
         data = await money_client.get_safe_to_spend()
         await send_event({"type": "tool_event", "tool": "get_safe_to_spend", "summary": "Checked safe-to-spend"})
-        await params.result_callback(data)
+        await params.result_callback(_paise_to_rupees_view(data))
 
     async def handle_budget_status(params: FunctionCallParams) -> None:
         data = await money_client.get_budget_status(date.today().strftime("%Y-%m"))
         await send_event({"type": "tool_event", "tool": "get_budget_status", "summary": "Checked budgets"})
-        await params.result_callback(data)
+        await params.result_callback(_paise_to_rupees_view(data))
 
     async def handle_list_goals(params: FunctionCallParams) -> None:
         goals = await money_client.list_goals()
         await send_event({"type": "tool_event", "tool": "list_goals", "summary": f"Listed {len(goals)} goal(s)"})
-        await params.result_callback({"goals": goals})
+        await params.result_callback({"goals": _paise_to_rupees_view(goals)})
 
     async def handle_affordability(params: FunctionCallParams) -> None:
         item_name = str(params.arguments.get("item_name", "item"))
         rupees = float(params.arguments.get("amount_rupees", 0))
         data = await money_client.check_affordability(item_name, max(1, int(round(rupees * 100))))
         await send_event({"type": "tool_event", "tool": "check_affordability", "summary": f"Checked ₹{rupees:.0f} {item_name}"})
-        await params.result_callback(data)
+        await params.result_callback(_paise_to_rupees_view(data))
 
     async def handle_simulate_savings(params: FunctionCallParams) -> None:
         cat = str(params.arguments.get("category_name", "Snacks"))
@@ -418,7 +472,7 @@ async def run_voice_session(websocket: WebSocket, language: str | None = None) -
             [{"category_name": cat, "reduction_paise": max(0, int(round(rupees * 100))), "frequency": freq}]
         )
         await send_event({"type": "tool_event", "tool": "simulate_savings_cut", "summary": f"Simulated {cat} cut"})
-        await params.result_callback(data)
+        await params.result_callback(_paise_to_rupees_view(data))
 
     # --- WRITE PREPARE TOOLS (never write to DB until double-confirmed!) ---
     async def handle_draft_expenses(params: FunctionCallParams) -> None:
@@ -475,7 +529,17 @@ async def run_voice_session(websocket: WebSocket, language: str | None = None) -
             payload={"category_name": cat, "cap_paise": cap_paise, "enforcement": enf, "rollover_policy": roll},
         )
         await send_event({"type": "tool_event", "tool": "prepare_create_budget", "summary": f"Staged budget: {cat} ₹{cap_rs:g}"})
-        await params.result_callback({"pending_id": action.id, "summary": summary, "confirmation_step": 0, "status": "awaiting_first_confirmation"})
+        audit_store.log_event(
+            session_id=session_id, app="paisa", turn=pending.turn_counter,
+            role="tool", event_type="stage_action", tool_name="prepare_create_budget",
+            content=summary,
+        )
+        await params.result_callback({
+            "pending_id": action.id,
+            "summary": summary,
+            "status": "awaiting_confirmation",
+            "instruction": "State this once in one short sentence and ask once to confirm.",
+        })
 
     async def handle_prepare_goal(params: FunctionCallParams) -> None:
         name = str(params.arguments.get("name") or "").strip()
@@ -496,7 +560,17 @@ async def run_voice_session(websocket: WebSocket, language: str | None = None) -
             },
         )
         await send_event({"type": "tool_event", "tool": "prepare_create_goal", "summary": f"Staged goal: {name}"})
-        await params.result_callback({"pending_id": action.id, "summary": summary, "confirmation_step": 0, "status": "awaiting_first_confirmation"})
+        audit_store.log_event(
+            session_id=session_id, app="paisa", turn=pending.turn_counter,
+            role="tool", event_type="stage_action", tool_name="prepare_create_goal",
+            content=summary,
+        )
+        await params.result_callback({
+            "pending_id": action.id,
+            "summary": summary,
+            "status": "awaiting_confirmation",
+            "instruction": "State this once in one short sentence and ask once to confirm.",
+        })
 
     async def handle_prepare_allocate_goal(params: FunctionCallParams) -> None:
         goal_name = str(params.arguments.get("goal_name") or "").strip()
@@ -513,7 +587,17 @@ async def run_voice_session(websocket: WebSocket, language: str | None = None) -
             payload={"goal_id": match["id"], "amount_paise": int(round(amount_rs * 100))},
         )
         await send_event({"type": "tool_event", "tool": "prepare_allocate_goal", "summary": summary})
-        await params.result_callback({"pending_id": action.id, "summary": summary, "confirmation_step": 0, "status": "awaiting_first_confirmation"})
+        audit_store.log_event(
+            session_id=session_id, app="paisa", turn=pending.turn_counter,
+            role="tool", event_type="stage_action", tool_name="prepare_allocate_goal",
+            content=summary,
+        )
+        await params.result_callback({
+            "pending_id": action.id,
+            "summary": summary,
+            "status": "awaiting_confirmation",
+            "instruction": "State this once in one short sentence and ask once to confirm.",
+        })
 
     async def handle_prepare_reverse(params: FunctionCallParams) -> None:
         tx_id = params.arguments.get("transaction_id")
@@ -532,7 +616,17 @@ async def run_voice_session(websocket: WebSocket, language: str | None = None) -
             payload={"tx_id": target["id"], "reason": reason},
         )
         await send_event({"type": "tool_event", "tool": "prepare_reverse_transaction", "summary": summary})
-        await params.result_callback({"pending_id": action.id, "summary": summary, "confirmation_step": 0, "status": "awaiting_first_confirmation"})
+        audit_store.log_event(
+            session_id=session_id, app="paisa", turn=pending.turn_counter,
+            role="tool", event_type="stage_action", tool_name="prepare_reverse_transaction",
+            content=summary,
+        )
+        await params.result_callback({
+            "pending_id": action.id,
+            "summary": summary,
+            "status": "awaiting_confirmation",
+            "instruction": "State this once in one short sentence and ask once to confirm.",
+        })
 
     async def handle_confirm_pending(params: FunctionCallParams) -> None:
         res = await pending.advance_confirmation(force_ui_approve=False)
@@ -562,7 +656,12 @@ async def run_voice_session(websocket: WebSocket, language: str | None = None) -
             await send_event({"type": "error", "message": f"Save failed: {res.get('result')}"})
         # Avoid repeating the full ledger summary back to the LLM on commit
         if status == "committed":
-            await params.result_callback({"status": "committed", "instruction": "Reply briefly ('Done, saved.') without repeating the items."})
+            audit_store.log_event(
+                session_id=session_id, app="paisa", turn=pending.turn_counter,
+                role="tool", event_type="commit", tool_name="confirm_pending_action",
+                content=str(res.get("summary") or ""),
+            )
+            await params.result_callback({"status": "committed", "instruction": "Reply ONLY 'Done, saved.' without repeating any details."})
         else:
             await params.result_callback(res)
 
@@ -591,7 +690,7 @@ async def run_voice_session(websocket: WebSocket, language: str | None = None) -
     llm.register_function("simulate_savings_cut", handle_simulate_savings)
 
     context = LLMContext(
-        messages=[{"role": "system", "content": VOICE_SYSTEM_PROMPT}],
+        messages=[{"role": "system", "content": system_prompt}],
         tools=_build_tools(),
     )
 
@@ -636,8 +735,8 @@ async def run_voice_session(websocket: WebSocket, language: str | None = None) -
         ),
         observers=[
             MetricsLogObserver(),
-            TurnTrackingObserver(pending),
-            AssistantTranscriptObserver(send_event),
+            TurnTrackingObserver(pending, session_id),
+            AssistantTranscriptObserver(send_event, session_id, pending),
         ],
         processor_unusable_policy=ProcessorUnusablePolicy.END,
     )
@@ -660,6 +759,7 @@ async def run_voice_session(websocket: WebSocket, language: str | None = None) -
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(transport, client):
         logger.info("Voice client disconnected")
+        audit_store.end_session(session_id)
         await runner.cancel()
 
     try:

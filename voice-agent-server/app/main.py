@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from .agent import run_voice_session
 from .config import settings
 from .money_client import money_client
+from .audit_store import audit_store
 from .newspaper import newspaper_store
 from .pending import PendingActionState
 from .sarvam_rest import (
@@ -327,6 +328,16 @@ async def api_chat(req: ChatRequest) -> dict[str, Any]:
         except Exception as exc:
             logger.warning("Optional TTS failed: {}", exc)
 
+    audit_store.log_event(
+        session_id=req.session_id, app="paisa", role="user",
+        event_type="chat_user", content=msg,
+    )
+    audit_store.log_event(
+        session_id=req.session_id, app="paisa", role="assistant",
+        event_type="chat_assistant", content=answer,
+        metadata={"confirmation_stage": confirmation_stage, "pending_id": pending_id},
+    )
+
     return {
         "answer": answer,
         "drafts": drafts,
@@ -342,6 +353,16 @@ async def api_chat(req: ChatRequest) -> dict[str, Any]:
             "recent_count": len(recent_txs),
         },
     }
+
+
+@app.get("/api/audit/conversations")
+async def api_list_audit_conversations(limit: int = Query(default=30, ge=1, le=100)) -> dict[str, Any]:
+    return {"sessions": audit_store.list_sessions(limit=limit)}
+
+
+@app.get("/api/audit/conversations/{session_id}")
+async def api_get_audit_conversation(session_id: str, limit: int = Query(default=200, ge=1, le=500)) -> dict[str, Any]:
+    return {"session_id": session_id, "events": audit_store.get_session_events(session_id, limit=limit)}
 
 
 @app.post("/api/tts")
@@ -543,6 +564,16 @@ async def api_suchi_chat(req: SuchiChatRequest) -> dict[str, Any]:
             audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
         except Exception as exc:
             logger.warning("Suchi optional TTS failed: {}", exc)
+
+    audit_store.log_event(
+        session_id=req.session_id, app="suchi", role="user",
+        event_type="chat_user", content=msg,
+    )
+    audit_store.log_event(
+        session_id=req.session_id, app="suchi", role="assistant",
+        event_type="chat_assistant", content=answer,
+        metadata={"navigate_page": navigate_page, "doc_id": doc.doc_id},
+    )
 
     return {
         "answer": answer,
