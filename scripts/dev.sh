@@ -11,7 +11,7 @@ if [[ -f "$ROOT/.env" ]]; then
 fi
 
 cleanup() {
-  echo "Stopping PaisaLens services..."
+  echo "Stopping InfyMoney services..."
   kill 0 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM

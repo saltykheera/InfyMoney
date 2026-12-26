@@ -153,7 +153,7 @@ class AssistantTranscriptObserver(BaseObserver):
 def _build_voice_system_prompt() -> str:
     today_iso = date.today().isoformat()
     return (
-        f"Today is {today_iso}. You are PaisaLens, a concise voice-first personal finance assistant for India. "
+        f"Today is {today_iso}. You are InfyMoney, a concise voice-first personal finance assistant for India. "
         "Respond in natural spoken language. Never use markdown, bullet points, newlines, or emoji. "
         "Keep every reply to 1 or 2 short sentences in ONE language matching the user (never ask the same question twice in English and Hindi). "
         "Never repeat what you already said. All *_rupees fields are already in INR rupees. "
@@ -742,7 +742,7 @@ async def run_voice_session(websocket: WebSocket, language: str | None = None) -
         context.add_message(
             {
                 "role": "system",
-                "content": "Greet the user warmly in one short sentence as PaisaLens.",
+                "content": "Greet the user warmly in one short sentence as InfyMoney.",
             }
         )
         await worker.queue_frames([LLMRunFrame()])

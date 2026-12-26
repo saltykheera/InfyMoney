@@ -25,7 +25,7 @@ from .sarvam_rest import (
 )
 from .suchi_agent import run_suchi_voice_session
 
-app = FastAPI(title="PaisaLens Voice Agent Server", version="0.2.0")
+app = FastAPI(title="InfyMoney Voice Agent Server", version="0.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -286,7 +286,7 @@ async def api_chat(req: ChatRequest) -> dict[str, Any]:
         if settings.SARVAM_API_KEY:
             try:
                 system = (
-                    "You are PaisaLens, a helpful multilingual personal finance assistant for India. "
+                    "You are InfyMoney, a helpful multilingual personal finance assistant for India. "
                     "Answer strictly using ONLY the JSON ledger context provided (which includes recent_transactions). "
                     "All *_paise fields are integer paise (divide by 100 for INR rupees). "
                     "If the user asks for recent or last transactions, list them directly from recent_transactions with description, rupee amount, category, and date. "

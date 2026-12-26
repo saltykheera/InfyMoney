@@ -6,7 +6,7 @@ export function SiteHeader() {
     <header className="flex items-center justify-between gap-4 border-b border-border/60 px-5 py-3">
       <Link href="/" className="flex items-center gap-2 text-sm font-semibold">
         <span className="inline-block h-2.5 w-2.5 rounded-full bg-emerald-500" />
-        PaisaLens
+        InfyMoney
       </Link>
       <nav className="flex items-center gap-1">
         <Link

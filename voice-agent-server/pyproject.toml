@@ -1,7 +1,7 @@
 [project]
 name = "paisa-voice-agent-server"
 version = "0.1.0"
-description = "FastAPI + Pipecat + Sarvam AI voice agent server for PaisaLens"
+description = "FastAPI + Pipecat + Sarvam AI voice agent server for InfyMoney"
 requires-python = ">=3.11"
 dependencies = [
     "pipecat-ai[sarvam]>=1.18",

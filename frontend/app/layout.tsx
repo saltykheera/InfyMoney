@@ -14,7 +14,7 @@ const fontMono = Geist_Mono({
 })
 
 export const metadata = {
-  title: "PaisaLens — Speak. Scan. Save.",
+  title: "InfyMoney — Speak. Scan. Save.",
   description:
     "Multilingual, voice-first personal finance companion powered by Sarvam AI and Pipecat.",
 }

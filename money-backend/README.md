@@ -1,6 +1,6 @@
 # money-backend (Go + SQLite + MCP)
 
-Production-structured Go modular monolith for PaisaLens personal money management, accounting, scheduled budgets, and savings goals.
+Production-structured Go modular monolith for InfyMoney personal money management, accounting, scheduled budgets, and savings goals.
 
 ## Key Design Guarantees
 - **Integer minor units (`int64` paise)** everywhere — zero floating-point currency math.

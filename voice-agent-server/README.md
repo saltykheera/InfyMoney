@@ -1,6 +1,6 @@
 # voice-agent-server (FastAPI + Pipecat + Sarvam AI)
 
-Real-time multilingual voice agent server for **PaisaLens**, following the Sarvam Pipecat Production Guide (`pipecat-ai>=1.18`):
+Real-time multilingual voice agent server for **InfyMoney**, following the Sarvam Pipecat Production Guide (`pipecat-ai>=1.18`):
 
 - **STT**: `SarvamRealtimeSTTService` (`saaras:v4`, `endpointing="vad"`, `stream_type="fast"`, `sample_rate=16000`)
 - **TTS**: `SarvamTTSService` (`bulbul:v4-flash`, `min_buffer_size=30`, `sample_rate=24000`, persona voices)

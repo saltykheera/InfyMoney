@@ -339,7 +339,7 @@ export function SuchiWorkspace() {
               href="/"
               className="hidden rounded-full px-2 py-0.5 text-[11px] text-neutral-400 hover:bg-neutral-100 hover:text-neutral-700 sm:inline-block"
             >
-              PaisaLens
+              InfyMoney
             </Link>
             <select
               className="h-6 rounded-full border border-neutral-200 bg-white px-2.5 text-[11px] text-neutral-800 outline-none"

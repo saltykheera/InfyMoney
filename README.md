@@ -1,4 +1,4 @@
-# PaisaLens — Speak. Scan. Save.
+# InfyMoney — Speak. Scan. Save.
 
 Multilingual, voice-first personal finance monorepo powered by **Sarvam AI**, **Pipecat**, **Go + SQLite**, and **Next.js**.
 
