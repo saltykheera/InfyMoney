@@ -1,7 +1,7 @@
 import asyncio
 from unittest.mock import AsyncMock
 
-from app.pending import PendingActionState
+from app.pending import PendingActionState, is_explicit_confirmation
 from app.sarvam_rest import heuristic_extract_expenses
 from app.serializer import BrowserPCMSerializer
 from pipecat.frames.frames import (
@@ -63,6 +63,9 @@ def test_single_confirmation_commits_on_first_yes():
     committed = asyncio.run(state.advance_confirmation(force_ui_approve=False))
     assert committed["status"] == "committed"
     assert state.current is None
+    assert is_explicit_confirmation("Save कर दो इसे, save कर दो।")
+    assert is_explicit_confirmation("confirm")
+    assert not is_explicit_confirmation("Create a budget of 20000")
 
 
 if __name__ == "__main__":

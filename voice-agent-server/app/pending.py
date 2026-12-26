@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import date
@@ -8,6 +9,16 @@ from typing import Any
 from loguru import logger
 
 from .money_client import MoneyBackendClient, money_client
+
+_CONFIRM_PHRASE_RE = re.compile(
+    r"^\s*(?:yes|yep|yeah|ok|okay|sure|confirm|save|save it|approve|haan|ha|han|ji|kar do|save kar do|save कर दो|हाँ|हां|ठीक है|theek hai|bilkul|done|go ahead)\b",
+    re.IGNORECASE,
+)
+
+
+def is_explicit_confirmation(text: str) -> bool:
+    """Return True when the user's utterance is an explicit confirmation/save command."""
+    return bool(text and _CONFIRM_PHRASE_RE.match(text.strip()))
 
 
 @dataclass
@@ -34,9 +45,12 @@ class PendingActionState:
         self.client = client or money_client
         self.current: PendingAction | None = None
         self.turn_counter: int = 0
+        self.last_user_text: str = ""
 
-    def next_turn(self) -> int:
+    def next_turn(self, user_text: str = "") -> int:
         self.turn_counter += 1
+        if user_text:
+            self.last_user_text = user_text
         return self.turn_counter
 
     def stage(

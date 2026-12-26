@@ -42,7 +42,7 @@ from pipecat.workers.runner import WorkerRunner
 from .audit_store import audit_store
 from .config import DEFAULT_VOICES_BY_LANG, settings
 from .money_client import money_client
-from .pending import PendingActionState
+from .pending import PendingActionState, is_explicit_confirmation
 from .sarvam_rest import extract_expenses_from_text
 from .serializer import BrowserPCMSerializer
 
@@ -80,7 +80,7 @@ class TurnTrackingObserver(BaseObserver):
             return
         text = (frame.text or "").strip()
         if text:
-            self._pending.next_turn()
+            self._pending.next_turn(text)
             audit_store.log_event(
                 session_id=self._session_id,
                 app="paisa",
@@ -160,11 +160,11 @@ def _build_voice_system_prompt() -> str:
         "ALWAYS call tools for real database actions and queries — NEVER guess or invent transactions, balances, or confirmation status. "
         "When the user asks for recent transactions, ALWAYS call get_recent_transactions. "
         "SINGLE CONFIRMATION RULE: "
-        "1) As soon as the user asks to log an expense, create a goal, create a budget, allocate to a goal, or reverse a transaction, "
-        "CALL the matching draft/prepare tool IMMEDIATELY on that turn — never pretend to draft in text without calling the tool. "
-        "2) State the item, amount, and deadline ONCE in one short sentence and ask once to confirm (e.g. 'Save goal Essentials 10K for 10,000 rupees by 31 January 2027?'). "
-        "3) When the user says yes/haan/ok/save, call confirm_pending_action. "
-        "4) After confirm_pending_action returns status='committed', say ONLY 'Done, saved.' (or 'Save ho gaya.') — NEVER repeat the item, amount, or ledger details. "
+        "1) As soon as the user asks to log an expense, create/change a goal, create/change a budget, allocate to a goal, or reverse a transaction, "
+        "you MUST call the matching draft/prepare tool IMMEDIATELY on that turn — NEVER ask 'save karoon?' or 'confirm?' without having called the tool first. "
+        "2) After the tool stages the item, state the item, amount, and deadline ONCE in one short sentence and ask once to confirm. "
+        "3) When the user says yes/haan/ok/confirm/save, call confirm_pending_action (or the prepare tool if not yet staged). "
+        "4) After status='committed', say ONLY 'Done, saved.' (or 'Save ho gaya.') — NEVER repeat the item, amount, or ledger details. "
         "If the user says no/cancel, call discard_pending_action."
     )
 
@@ -474,7 +474,28 @@ async def run_voice_session(websocket: WebSocket, language: str | None = None) -
         await send_event({"type": "tool_event", "tool": "simulate_savings_cut", "summary": f"Simulated {cat} cut"})
         await params.result_callback(_paise_to_rupees_view(data))
 
-    # --- WRITE PREPARE TOOLS (never write to DB until double-confirmed!) ---
+    async def _finish_stage(params: FunctionCallParams, action_id: str, summary: str, tool_name: str) -> None:
+        # If the user already said "save" / "confirm" on this turn (e.g. after an un-staged discussion),
+        # commit immediately so they never have to confirm twice.
+        if is_explicit_confirmation(pending.last_user_text):
+            res = await pending.advance_confirmation(force_ui_approve=True)
+            if res.get("status") == "committed":
+                await send_event({"type": "draft_saved", "pending_id": action_id, "kind": res.get("kind"), "summary": summary})
+                await send_event({"type": "tool_event", "tool": tool_name, "summary": "Saved to database"})
+                audit_store.log_event(
+                    session_id=session_id, app="paisa", turn=pending.turn_counter,
+                    role="tool", event_type="commit", tool_name=tool_name, content=summary,
+                )
+                await params.result_callback({"status": "committed", "instruction": "Reply ONLY 'Done, saved.' without repeating any details."})
+                return
+        await params.result_callback({
+            "pending_id": action_id,
+            "summary": summary,
+            "status": "awaiting_confirmation",
+            "instruction": "State this once in one short sentence and ask once to confirm.",
+        })
+
+    # --- WRITE PREPARE TOOLS (single confirmation before committing!) ---
     async def handle_draft_expenses(params: FunctionCallParams) -> None:
         raw_text = str(params.arguments.get("raw_text", ""))
         drafts, extractor = await extract_expenses_from_text(raw_text)
@@ -501,17 +522,7 @@ async def run_voice_session(websocket: WebSocket, language: str | None = None) -
         await send_event(
             {"type": "tool_event", "tool": "draft_expenses", "summary": f"Staged {len(draft_dicts)} draft(s)"}
         )
-        await params.result_callback(
-            {
-                "pending_id": action.id,
-                "draft_count": len(draft_dicts),
-                "total_rupees": total_rs,
-                "summary": summary,
-                "confirmation_step": 0,
-                "status": "awaiting_confirmation",
-                "instruction": "Read back the exact summary once and ask for confirmation. Do NOT save yet.",
-            }
-        )
+        await _finish_stage(params, action.id, summary, "draft_expenses")
 
     async def handle_prepare_budget(params: FunctionCallParams) -> None:
         cat = str(params.arguments.get("category_name") or "Overall")
@@ -534,12 +545,7 @@ async def run_voice_session(websocket: WebSocket, language: str | None = None) -
             role="tool", event_type="stage_action", tool_name="prepare_create_budget",
             content=summary,
         )
-        await params.result_callback({
-            "pending_id": action.id,
-            "summary": summary,
-            "status": "awaiting_confirmation",
-            "instruction": "State this once in one short sentence and ask once to confirm.",
-        })
+        await _finish_stage(params, action.id, summary, "prepare_create_budget")
 
     async def handle_prepare_goal(params: FunctionCallParams) -> None:
         name = str(params.arguments.get("name") or "").strip()
@@ -565,12 +571,7 @@ async def run_voice_session(websocket: WebSocket, language: str | None = None) -
             role="tool", event_type="stage_action", tool_name="prepare_create_goal",
             content=summary,
         )
-        await params.result_callback({
-            "pending_id": action.id,
-            "summary": summary,
-            "status": "awaiting_confirmation",
-            "instruction": "State this once in one short sentence and ask once to confirm.",
-        })
+        await _finish_stage(params, action.id, summary, "prepare_create_goal")
 
     async def handle_prepare_allocate_goal(params: FunctionCallParams) -> None:
         goal_name = str(params.arguments.get("goal_name") or "").strip()
@@ -592,12 +593,7 @@ async def run_voice_session(websocket: WebSocket, language: str | None = None) -
             role="tool", event_type="stage_action", tool_name="prepare_allocate_goal",
             content=summary,
         )
-        await params.result_callback({
-            "pending_id": action.id,
-            "summary": summary,
-            "status": "awaiting_confirmation",
-            "instruction": "State this once in one short sentence and ask once to confirm.",
-        })
+        await _finish_stage(params, action.id, summary, "prepare_allocate_goal")
 
     async def handle_prepare_reverse(params: FunctionCallParams) -> None:
         tx_id = params.arguments.get("transaction_id")
@@ -621,12 +617,7 @@ async def run_voice_session(websocket: WebSocket, language: str | None = None) -
             role="tool", event_type="stage_action", tool_name="prepare_reverse_transaction",
             content=summary,
         )
-        await params.result_callback({
-            "pending_id": action.id,
-            "summary": summary,
-            "status": "awaiting_confirmation",
-            "instruction": "State this once in one short sentence and ask once to confirm.",
-        })
+        await _finish_stage(params, action.id, summary, "prepare_reverse_transaction")
 
     async def handle_confirm_pending(params: FunctionCallParams) -> None:
         res = await pending.advance_confirmation(force_ui_approve=False)
