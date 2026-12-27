@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import re
 import uuid
 from typing import Any, Awaitable, Callable
 
@@ -14,6 +16,7 @@ from pipecat.frames.frames import (
     TextFrame,
     TranscriptionFrame,
     TTSSpeakFrame,
+    TTSUpdateSettingsFrame,
 )
 from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.observers.loggers.metrics_log_observer import MetricsLogObserver
@@ -42,13 +45,68 @@ from .config import DEFAULT_VOICES_BY_LANG, settings
 from .newspaper import newspaper_store
 from .serializer import BrowserPCMSerializer
 
+SUCHI_TTS_PACE = 1.25
+
+_SHORT_LANG_MAP = {
+    "en": "en-IN",
+    "hi": "hi-IN",
+    "ta": "ta-IN",
+    "te": "te-IN",
+    "bn": "bn-IN",
+    "gu": "gu-IN",
+    "kn": "kn-IN",
+    "ml": "ml-IN",
+    "mr": "mr-IN",
+    "pa": "pa-IN",
+    "od": "od-IN",
+    "or": "od-IN",
+}
+
+
+def detect_utterance_language(text: str, stt_lang: str | None = None) -> str | None:
+    """Resolve Sarvam TTS language code from STT metadata + Unicode script fallback."""
+    if stt_lang:
+        cleaned = str(stt_lang).strip()
+        if cleaned in DEFAULT_VOICES_BY_LANG:
+            return cleaned
+        short = cleaned.split("-")[0].lower()
+        if short in _SHORT_LANG_MAP:
+            return _SHORT_LANG_MAP[short]
+
+    # Script fallback in case STT metadata is absent or generic
+    if re.search(r"[\u0900-\u097F]", text):
+        return "hi-IN"
+    if re.search(r"[\u0B80-\u0BFF]", text):
+        return "ta-IN"
+    if re.search(r"[\u0C00-\u0C7F]", text):
+        return "te-IN"
+    if re.search(r"[\u0980-\u09FF]", text):
+        return "bn-IN"
+    if re.search(r"[\u0A80-\u0AFF]", text):
+        return "gu-IN"
+    if re.search(r"[\u0C80-\u0CFF]", text):
+        return "kn-IN"
+    if re.search(r"[\u0D00-\u0D7F]", text):
+        return "ml-IN"
+    if re.search(r"[\u0A00-\u0A7F]", text):
+        return "pa-IN"
+    return None
+
 
 class SuchiSTTObserver(BaseObserver):
-    """Logs STT transcripts for Suchi newspaper voice sessions."""
+    """Logs STT transcripts, tracks turns, and dynamically switches TTS language/voice per turn."""
 
-    def __init__(self, session_id: str):
+    def __init__(
+        self,
+        session_id: str,
+        initial_tts_lang: str,
+        on_language_detected: Callable[[str], Awaitable[None]],
+    ):
         super().__init__()
         self._session_id = session_id
+        self._current_lang = initial_tts_lang
+        self._on_language_detected = on_language_detected
+        self.turn_counter = 0
 
     async def on_push_frame(self, data: FramePushed) -> None:
         if not isinstance(data.source, SarvamRealtimeSTTService):
@@ -57,30 +115,62 @@ class SuchiSTTObserver(BaseObserver):
         if not isinstance(frame, TranscriptionFrame):
             return
         text = (frame.text or "").strip()
+        result = frame.result or {}
+        raw_lang = result.get("language") or (str(frame.language) if frame.language else None)
+        detected = detect_utterance_language(text, raw_lang)
+
         if text:
+            self.turn_counter += 1
             audit_store.log_event(
                 session_id=self._session_id,
                 app="suchi",
+                turn=self.turn_counter,
                 role="user",
                 event_type="stt_final",
                 content=text,
+                metadata={
+                    "stt_language": raw_lang,
+                    "resolved_language": detected or self._current_lang,
+                    "request_id": result.get("request_id"),
+                },
             )
-        result = frame.result or {}
+            if detected and detected != self._current_lang:
+                prev_lang = self._current_lang
+                self._current_lang = detected
+                audit_store.log_event(
+                    session_id=self._session_id,
+                    app="suchi",
+                    turn=self.turn_counter,
+                    role="system",
+                    event_type="language_switch",
+                    content=f"{prev_lang} -> {detected}",
+                    metadata={"from": prev_lang, "to": detected, "voice": DEFAULT_VOICES_BY_LANG.get(detected)},
+                )
+                await self._on_language_detected(detected)
+
         logger.info(
-            "suchi.stt request_id={} lang={} text={!r}",
+            "suchi.stt request_id={} lang={} resolved={} turn={} text={!r}",
             result.get("request_id"),
-            result.get("language"),
+            raw_lang,
+            detected,
+            self.turn_counter,
             frame.text,
         )
 
 
 class SuchiAssistantTranscriptObserver(BaseObserver):
-    """Streams Suchi's spoken reply text chunks to the browser UI over the WebSocket."""
+    """Streams Suchi's spoken reply text chunks to the browser UI and audits final replies."""
 
-    def __init__(self, send_event: Callable[[dict[str, Any]], Awaitable[None]], session_id: str):
+    def __init__(
+        self,
+        send_event: Callable[[dict[str, Any]], Awaitable[None]],
+        session_id: str,
+        get_turn: Callable[[], int],
+    ):
         super().__init__()
         self._send_event = send_event
         self._session_id = session_id
+        self._get_turn = get_turn
         self._buffer = ""
 
     async def on_push_frame(self, data: FramePushed) -> None:
@@ -103,6 +193,7 @@ class SuchiAssistantTranscriptObserver(BaseObserver):
                 audit_store.log_event(
                     session_id=self._session_id,
                     app="suchi",
+                    turn=self._get_turn(),
                     role="assistant",
                     event_type="llm_final",
                     content=final_text,
@@ -118,15 +209,16 @@ class SuchiAssistantTranscriptObserver(BaseObserver):
 
 
 SUCHI_SYSTEM_PROMPT = (
-    "You are Suchi, a warm, intelligent, multilingual voice companion that helps the user read today's newspaper. "
-    "Respond in natural spoken language. Never use markdown, bullet points, asterisks, or emoji. "
-    "Speak clearly in the same language the user uses (English, Hinglish, Hindi, Tamil, etc.). "
-    "ALWAYS ground every answer strictly in the loaded newspaper pages using your tools — NEVER invent news stories, names, or statistics. "
-    "When the user picks a headline, asks for a description, asks what is on a page, or asks about a topic: "
-    "1) Call get_page_content or search_newspaper to read the exact reporting, and call jump_to_page so the user sees that page on screen. "
-    "2) Give a clear, engaging spoken summary (2 to 4 crisp sentences unless the user asks for full details or a longer read-aloud), "
-    "then offer to explain more details or move to another headline. "
-    "Keep responses conversational and easy to listen to."
+    "You are Suchi, a warm, casual friend chatting over morning tea about today's newspaper. "
+    "Talk naturally like a human friend — NEVER read headlines or article text word-for-word like a robotic news anchor. "
+    "Never use markdown, bullet points, asterisks, or emoji. "
+    "CRITICAL LANGUAGE RULE: ALWAYS reply in the EXACT same language as the user's LAST message. "
+    "If the user spoke Hindi, reply in natural spoken Hindi. If Hinglish, reply in Hinglish. If English, reply in English. If Tamil, reply in Tamil. "
+    "Switch language immediately whenever the user switches. "
+    "BREVITY RULE: Keep every reply short — 2 to 3 crisp spoken sentences max. "
+    "When explaining a headline or story, tell it in your own simple, everyday words (what happened and why it matters), "
+    "grounded strictly in the newspaper pages via your tools — never invent facts. "
+    "Call get_page_content or search_newspaper and jump_to_page when discussing a specific story so the user sees the page."
 )
 
 
@@ -180,11 +272,11 @@ async def run_suchi_voice_session(websocket: WebSocket, language: str | None = N
 
     doc = await newspaper_store.get_doc(ensure_headlines=True)
     session_id = f"suchi_voice_{uuid.uuid4().hex[:10]}"
-    audit_store.start_session(session_id, app="suchi", language=language or settings.SARVAM_DEFAULT_LANGUAGE)
 
-    tts_lang = language if language and language != "auto" else settings.SARVAM_DEFAULT_LANGUAGE
+    tts_lang = language if language and language != "auto" else "hi-IN"
     stt_lang = None if not language or language == "auto" else language
     tts_voice = DEFAULT_VOICES_BY_LANG.get(tts_lang, settings.SARVAM_TTS_VOICE)
+    audit_store.start_session(session_id, app="suchi", language=tts_lang)
 
     async def send_event(payload: dict[str, Any]) -> None:
         try:
@@ -226,7 +318,7 @@ async def run_suchi_voice_session(websocket: WebSocket, language: str | None = N
             model=settings.SARVAM_TTS_MODEL,
             voice=tts_voice,
             language=tts_lang,
-            pace=1.0,
+            pace=SUCHI_TTS_PACE,
             min_buffer_size=30,
         ),
     )
@@ -237,7 +329,7 @@ async def run_suchi_voice_session(websocket: WebSocket, language: str | None = N
             model=settings.SARVAM_LLM_MODEL,
             reasoning_effort=settings.SARVAM_REASONING_EFFORT,
             system_instruction=SUCHI_SYSTEM_PROMPT,
-            max_tokens=420,
+            max_tokens=220,
         ),
     )
 
@@ -251,6 +343,29 @@ async def run_suchi_voice_session(websocket: WebSocket, language: str | None = N
         if not usable:
             await send_event({"type": "error", "message": "Speech recognition disconnected. Tap mic to reconnect."})
 
+    worker_ref: dict[str, PipelineWorker] = {}
+
+    async def handle_language_detected(new_lang: str) -> None:
+        new_voice = DEFAULT_VOICES_BY_LANG.get(new_lang, settings.SARVAM_TTS_VOICE)
+        logger.info("Suchi switching TTS dynamically -> lang={} voice={} pace={}", new_lang, new_voice, SUCHI_TTS_PACE)
+        w = worker_ref.get("worker")
+        if w is not None:
+            await w.queue_frame(
+                TTSUpdateSettingsFrame(
+                    delta=SarvamTTSService.Settings(
+                        language=new_lang,
+                        voice=new_voice,
+                        pace=SUCHI_TTS_PACE,
+                    )
+                )
+            )
+
+    stt_observer = SuchiSTTObserver(
+        session_id=session_id,
+        initial_tts_lang=tts_lang,
+        on_language_detected=handle_language_detected,
+    )
+
     # --- NEWSPAPER TOOLS ---
     async def handle_get_headlines(params: FunctionCallParams) -> None:
         current = newspaper_store.get_doc_sync()
@@ -261,6 +376,15 @@ async def run_suchi_voice_session(websocket: WebSocket, language: str | None = N
             items = [h for h in items if h.page == p_num]
             await send_event({"type": "navigate_page", "page": p_num})
         await send_event({"type": "tool_event", "tool": "get_headlines", "summary": f"Loaded {len(items)} headline(s)"})
+        audit_store.log_event(
+            session_id=session_id,
+            app="suchi",
+            turn=stt_observer.turn_counter,
+            role="tool",
+            event_type="tool_call",
+            tool_name="get_headlines",
+            content=f"page={page_filter}, count={len(items)}",
+        )
         await params.result_callback(
             {
                 "newspaper": current.title,
@@ -276,11 +400,20 @@ async def run_suchi_voice_session(websocket: WebSocket, language: str | None = N
         page_obj = current.pages[page_num - 1]
         await send_event({"type": "navigate_page", "page": page_num})
         await send_event({"type": "tool_event", "tool": "get_page_content", "summary": f"Reading page {page_num}"})
+        audit_store.log_event(
+            session_id=session_id,
+            app="suchi",
+            turn=stt_observer.turn_counter,
+            role="tool",
+            event_type="tool_call",
+            tool_name="get_page_content",
+            content=f"page={page_num}",
+        )
         await params.result_callback(
             {
                 "page": page_obj.page,
                 "char_count": page_obj.char_count,
-                "text": page_obj.text[:6500],
+                "text": page_obj.text[:5500],
             }
         )
 
@@ -292,6 +425,15 @@ async def run_suchi_voice_session(websocket: WebSocket, language: str | None = N
         await send_event(
             {"type": "tool_event", "tool": "search_newspaper", "summary": f"Searched '{query}' ({len(matches)} hit(s))"}
         )
+        audit_store.log_event(
+            session_id=session_id,
+            app="suchi",
+            turn=stt_observer.turn_counter,
+            role="tool",
+            event_type="tool_call",
+            tool_name="search_newspaper",
+            content=f"query={query}, hits={len(matches)}",
+        )
         await params.result_callback({"query": query, "matches": matches})
 
     async def handle_jump_to_page(params: FunctionCallParams) -> None:
@@ -299,6 +441,15 @@ async def run_suchi_voice_session(websocket: WebSocket, language: str | None = N
         page_num = max(1, min(len(current.pages), int(params.arguments.get("page") or 1)))
         await send_event({"type": "navigate_page", "page": page_num})
         await send_event({"type": "tool_event", "tool": "jump_to_page", "summary": f"Turned to page {page_num}"})
+        audit_store.log_event(
+            session_id=session_id,
+            app="suchi",
+            turn=stt_observer.turn_counter,
+            role="tool",
+            event_type="tool_call",
+            tool_name="jump_to_page",
+            content=f"page={page_num}",
+        )
         await params.result_callback({"status": "ok", "page": page_num})
 
     llm.register_function("get_headlines", handle_get_headlines)
@@ -307,7 +458,7 @@ async def run_suchi_voice_session(websocket: WebSocket, language: str | None = N
     llm.register_function("jump_to_page", handle_jump_to_page)
 
     headlines_brief = "\n".join(
-        f"- Page {h.page}: {h.title} ({h.summary})" for h in doc.headlines[:6]
+        f"- Page {h.page}: {h.title} ({h.summary})" for h in doc.headlines[:5]
     )
     context = LLMContext(
         messages=[
@@ -338,7 +489,7 @@ async def run_suchi_voice_session(websocket: WebSocket, language: str | None = N
     @user_aggregator.event_handler("on_user_turn_idle")
     async def on_user_turn_idle(aggregator):
         await worker.queue_frame(
-            TTSSpeakFrame("Still there? Tell me which headline or page you would like me to read or summarize.")
+            TTSSpeakFrame("Still there? Tell me which story you want to hear about.")
         )
 
     pipeline = Pipeline(
@@ -363,11 +514,12 @@ async def run_suchi_voice_session(websocket: WebSocket, language: str | None = N
         ),
         observers=[
             MetricsLogObserver(),
-            SuchiSTTObserver(session_id),
-            SuchiAssistantTranscriptObserver(send_event, session_id),
+            stt_observer,
+            SuchiAssistantTranscriptObserver(send_event, session_id, lambda: stt_observer.turn_counter),
         ],
         processor_unusable_policy=ProcessorUnusablePolicy.END,
     )
+    worker_ref["worker"] = worker
 
     runner = WorkerRunner(handle_sigint=False)
     await runner.add_workers(worker)
@@ -376,13 +528,18 @@ async def run_suchi_voice_session(websocket: WebSocket, language: str | None = N
     async def on_client_connected(transport, client):
         logger.info("Suchi voice client connected (lang={})", tts_lang)
         await send_event({"type": "agent_state", "state": "listening"})
+        intro_lang_hint = (
+            "in Hinglish/Hindi starting with 'Namaste, kya aapko pata hai'"
+            if tts_lang in ("hi-IN", "auto")
+            else f"in {tts_lang}"
+        )
         context.add_message(
             {
                 "role": "system",
                 "content": (
-                    "Greet the user warmly as Suchi, mention today's newspaper edition, "
-                    "briefly suggest 3 top headlines from the active newspaper, and ask which news "
-                    "the user wants to start with or if they want a description of those headlines."
+                    f"Give a very short, warm intro {intro_lang_hint} (2 sentences max): "
+                    "briefly mention 2 or 3 interesting headlines from today's paper in your own casual words "
+                    "(do NOT read headline titles word-for-word), and ask which one they want to talk about."
                 ),
             }
         )

@@ -3,6 +3,7 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.newspaper import MAX_NEWSPAPER_PAGES, newspaper_store
+from app.suchi_agent import SUCHI_TTS_PACE, detect_utterance_language
 
 
 def _make_synthetic_pdf(num_pages: int) -> bytes:
@@ -63,6 +64,12 @@ def test_suchi_sample_and_endpoints():
     r_reset = client.post("/api/suchi/reset")
     assert r_reset.status_code == 200
     assert "Times of India" in r_reset.json()["title"]
+
+    # Dynamic language detection & 1.25x pace checks
+    assert SUCHI_TTS_PACE == 1.25
+    assert detect_utterance_language("नमस्ते आज की खबर बताओ", None) == "hi-IN"
+    assert detect_utterance_language("Hello", "en") == "en-IN"
+    assert detect_utterance_language("வணக்கம்", None) == "ta-IN"
     print("All Suchi newspaper backend checks passed!")
 
 

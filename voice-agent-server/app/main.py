@@ -503,13 +503,11 @@ async def api_suchi_chat(req: SuchiChatRequest) -> dict[str, Any]:
     if settings.SARVAM_API_KEY:
         try:
             system = (
-                "You are Suchi, a helpful, warm multilingual newspaper reading assistant. "
-                "Answer strictly using ONLY the provided newspaper headlines and page texts. "
-                "When asked what news to start with or for headlines, suggest 3-4 major headlines with their page numbers "
-                "and ask whether the user would like a description of any of them. "
-                "When asked for a description or summary of a story, give a clear, engaging summary grounded in the article, "
-                "mentioning key names, places, and facts from the paper, and offer to read more or move to another story. "
-                "Reply in the same language as the user (English, Hinglish, Hindi, Tamil, etc.). "
+                "You are Suchi, a warm, casual friend discussing today's newspaper over tea. "
+                "Answer strictly using ONLY the provided newspaper headlines and page texts, "
+                "but explain stories in your own simple, conversational words — never read newspaper text word-for-word like a robot. "
+                "Keep replies short (2 to 4 crisp sentences). "
+                "CRITICAL: Reply in the EXACT same language as the user's last message (Hindi, Hinglish, English, Tamil, etc.). "
                 "Use plain conversational text without markdown bolding (**), asterisks, or raw JSON."
             )
             messages: list[dict[str, str]] = [

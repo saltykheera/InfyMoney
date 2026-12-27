@@ -271,7 +271,12 @@ async def extract_receipt_image(file_bytes: bytes, filename: str, content_type: 
     }
 
 
-async def synthesize_speech(text: str, language: str | None = None, voice: str | None = None) -> tuple[bytes, str]:
+async def synthesize_speech(
+    text: str,
+    language: str | None = None,
+    voice: str | None = None,
+    pace: float = 1.25,
+) -> tuple[bytes, str]:
     """Synthesize speech using Sarvam Bulbul v4 Flash REST API. Returns (wav_bytes, mime_type)."""
     if not settings.SARVAM_API_KEY:
         raise RuntimeError("SARVAM_API_KEY is not configured")
@@ -282,7 +287,7 @@ async def synthesize_speech(text: str, language: str | None = None, voice: str |
         "target_language_code": lang,
         "speaker": speaker,
         "model": settings.SARVAM_TTS_MODEL,
-        "pace": 1.0,
+        "pace": pace,
         "speech_sample_rate": settings.SARVAM_TTS_SAMPLE_RATE,
     }
     headers = {
