@@ -41,6 +41,10 @@ def test_suchi_sample_and_endpoints():
     assert len(hits) >= 1
     assert hits[0]["page"] == 1
 
+    coal_hits = newspaper_store.search_pages("coal mine")
+    assert len(coal_hits) >= 1
+    assert any(h["page"] == 3 for h in coal_hits)
+
     r_chat = client.post(
         "/api/suchi/chat",
         json={"message": "Tell me about Sam Altman on page 1", "session_id": "test-suchi"},

@@ -216,9 +216,9 @@ SUCHI_SYSTEM_PROMPT = (
     "If the user spoke Hindi, reply in natural spoken Hindi. If Hinglish, reply in Hinglish. If English, reply in English. If Tamil, reply in Tamil. "
     "Switch language immediately whenever the user switches. "
     "BREVITY RULE: Keep every reply short — 2 to 3 crisp spoken sentences max. "
-    "When explaining a headline or story, tell it in your own simple, everyday words (what happened and why it matters), "
-    "grounded strictly in the newspaper pages via your tools — never invent facts. "
-    "Call get_page_content or search_newspaper and jump_to_page when discussing a specific story so the user sees the page."
+    "GROUNDING RULE: Whenever the user asks about ANY topic, incident, place, or keyword (e.g. coal mine, AQI, blast, Trump, etc.), "
+    "ALWAYS call search_newspaper(query) FIRST before answering so you get the exact page and full article details — never guess which page it is on. "
+    "Explain stories in your own simple, everyday words (what happened and why it matters), and call jump_to_page when switching pages."
 )
 
 
@@ -390,14 +390,17 @@ async def run_suchi_voice_session(websocket: WebSocket, language: str | None = N
                 "newspaper": current.title,
                 "edition": current.edition,
                 "page_count": len(current.pages),
-                "headlines": [h.model_dump() for h in items],
+                "headlines": [
+                    {"page": h.page, "title": h.title, "summary": h.summary, "section": h.section}
+                    for h in items
+                ],
             }
         )
 
     async def handle_get_page_content(params: FunctionCallParams) -> None:
         current = newspaper_store.get_doc_sync()
         page_num = max(1, min(len(current.pages), int(params.arguments.get("page") or 1)))
-        page_obj = current.pages[page_num - 1]
+        details = newspaper_store.get_page_details(page_num)
         await send_event({"type": "navigate_page", "page": page_num})
         await send_event({"type": "tool_event", "tool": "get_page_content", "summary": f"Reading page {page_num}"})
         audit_store.log_event(
@@ -407,15 +410,9 @@ async def run_suchi_voice_session(websocket: WebSocket, language: str | None = N
             role="tool",
             event_type="tool_call",
             tool_name="get_page_content",
-            content=f"page={page_num}",
+            content=f"page={page_num}, articles={len(details.get('articles', []))}",
         )
-        await params.result_callback(
-            {
-                "page": page_obj.page,
-                "char_count": page_obj.char_count,
-                "text": page_obj.text[:5500],
-            }
-        )
+        await params.result_callback(details)
 
     async def handle_search_newspaper(params: FunctionCallParams) -> None:
         query = str(params.arguments.get("query") or "").strip()
@@ -458,7 +455,7 @@ async def run_suchi_voice_session(websocket: WebSocket, language: str | None = N
     llm.register_function("jump_to_page", handle_jump_to_page)
 
     headlines_brief = "\n".join(
-        f"- Page {h.page}: {h.title} ({h.summary})" for h in doc.headlines[:5]
+        f"- [Page {h.page}] {h.title}: {h.summary}" for h in doc.headlines
     )
     context = LLMContext(
         messages=[
