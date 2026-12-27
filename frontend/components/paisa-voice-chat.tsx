@@ -1,7 +1,6 @@
 "use client"
 
 import { useCallback, useEffect, useRef, useState } from "react"
-import Link from "next/link"
 import {
   Camera,
   CheckCircle2,
@@ -10,7 +9,6 @@ import {
   Loader2,
   Mic,
   MicOff,
-  Newspaper,
   Send,
   Sparkles,
   Volume2,
@@ -409,28 +407,19 @@ export function PaisaVoiceChat() {
             {safeToSpend ? formatINR(safeToSpend.safe_to_spend_paise) : "—"}
           </span>
         </Badge>
-        <div className="flex items-center gap-1.5">
-          <Link
-            href="/suchi"
-            className="inline-flex h-6 items-center gap-1 rounded-full border border-neutral-200 bg-white px-2.5 text-[11px] text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-900"
-          >
-            <Newspaper className="h-3 w-3 text-amber-600" />
-            Suchi
-          </Link>
-          <select
-            className="h-6 rounded-full border border-neutral-200 bg-white px-2.5 text-[11px] text-neutral-800 outline-none"
-            value={language}
-            onChange={(e) => setLanguage(e.target.value)}
-            disabled={voice.connected}
-            aria-label="Preferred language"
-          >
-            {LANGUAGES.map((l) => (
-              <option key={l.code} value={l.code}>
-                {l.label}
-              </option>
-            ))}
-          </select>
-        </div>
+        <select
+          className="h-6 rounded-full border border-neutral-200 bg-white px-2.5 text-[11px] text-neutral-800 outline-none"
+          value={language}
+          onChange={(e) => setLanguage(e.target.value)}
+          disabled={voice.connected}
+          aria-label="Preferred language"
+        >
+          {LANGUAGES.map((l) => (
+            <option key={l.code} value={l.code}>
+              {l.label}
+            </option>
+          ))}
+        </select>
       </div>
 
       {/* Scrollable compact chat + centered ElevenLabs Orb */}
